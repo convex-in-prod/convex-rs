@@ -6,7 +6,10 @@ use convex_sync_types::{
 use tokio::sync::mpsc;
 use url::Url;
 
-use crate::value::Value;
+use crate::{
+    client::ClientObserver,
+    value::Value,
+};
 
 pub mod web_socket_manager;
 
@@ -31,8 +34,8 @@ pub enum ProtocolResponse {
     ReconnectStarted,
 }
 
-#[derive(Debug)]
 /// The state of the Convex WebSocket connection
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum WebSocketState {
     /// The WebSocket is open and connected
     Connected,
@@ -49,6 +52,7 @@ pub trait SyncProtocol: Send + Sized {
         on_response: mpsc::UnboundedSender<ProtocolResponse>,
         on_state_change: Option<mpsc::Sender<WebSocketState>>,
         client_id: &str,
+        observer: Option<ClientObserver>,
     ) -> anyhow::Result<Self>;
     /// Send `message` on the WebSocket. Returns once the message was written,
     /// or once a write was attempted and failed, since part of the message
@@ -56,4 +60,9 @@ pub trait SyncProtocol: Send + Sized {
     /// message was dropped without being written.
     async fn send(&mut self, message: ClientMessage) -> anyhow::Result<()>;
     async fn reconnect(&mut self, request: ReconnectRequest);
+
+    /// Stop owned transport tasks before completing client shutdown.
+    async fn close(&mut self) -> Result<(), tokio::task::JoinError> {
+        Ok(())
+    }
 }

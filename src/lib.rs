@@ -55,6 +55,7 @@ pub use client::{
         QueryStateStream,
         QuerySubscription,
     },
+    ClientEvent,
     ConvexClient,
     ConvexClientBuilder,
 };

@@ -86,17 +86,21 @@ impl RequestManager {
     /// Returns whether the request completed immediately (actions and failed
     /// mutations) rather than waiting for a transition past its timestamp.
     ///
-    /// Responses to requests that are no longer tracked or already completed
+    /// Duplicate mutation responses for previously issued IDs
     /// are ignored. They happen when a mutation is resent after a reconnect:
     /// the first response is kept, as in the JS client's `request_manager.ts`.
     pub fn update_request(
         &mut self,
         request_id: &RequestId,
+        next_request_id: RequestId,
         request_type: RequestType,
         value: FunctionResult,
         ts: Option<Timestamp>,
     ) -> Result<bool, ReconnectProtocolReason> {
         let Some((request, _)) = self.ongoing_requests.get_mut(request_id) else {
+            if *request_id >= next_request_id || request_type != RequestType::Mutation {
+                return Err("Invalid request id from server".into());
+            }
             tracing::debug!("Ignoring response to request {request_id:?}, which already completed");
             return Ok(false);
         };
