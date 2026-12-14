@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Roman Leventov <leventov.ru@gmail.com>
 Date: Wed, 30 Sep 2026 01:01:04 +0800
-Subject: [PATCH 2/4] client: expose ordered observations and joined shutdown
+Subject: [PATCH] client: expose ordered observations and joined shutdown
 
 Install a synchronous observer before workers start, report each received
 query-set transition and connection state, and report terminal closure
@@ -17,18 +17,21 @@ with live client clones. Join the transport and retain its panic for close
 to report. End the transport when its request stream closes, including
 while it waits for reconnect acknowledgement.
 
-Preserve mutation visibility ordering: complete successful mutations only
-after a query transition reaches their commit timestamp. Complete plain
-and structured errors immediately and remove them from reconnect replay.
-Ignore legitimate late repeated mutation responses after completion while
-retaining future-ID and active request-type validation. These completion
-and duplicate-response corrections are independently authored.
+Use upstream session identity, write acknowledgement, stale-response
+draining, optimistic rollback and mutation settlement. Validate future
+request IDs and active request types while tolerating late mutation
+responses. Publish the result receiver before a flush can be interrupted
+by a disconnect. Only server transitions trigger observation callbacks.
 
 Adapt terminal worker progress handling from upstream PR #16:
 https://github.com/get-convex/convex-rs/pull/16
 Source commit: 8c0e01c56b4f7f507595ec2eddee22f19fc5e7d4
 Use transport closure as terminal within the existing shared shutdown
 owner rather than introducing a separate retry or task-lifecycle API.
+
+Re-enable upstream's local WebSocket tests for stale messages and auth
+refresh during reconnect. The refactor left those fixtures outside the
+test module tree.
 
 Add local WebSocket lifecycle, completion-order, late-response and terminal
 OCC fixtures. Document the replay, observation and immutable source
@@ -37,30 +40,33 @@ retention; they do not establish real-backend deduplication retention.
 
 Co-authored-by: David Potgieter <2729962+david-potgieter@users.noreply.github.com>
 ---
- patches/README.md                  |  62 ++++
+ patches/README.md                  |  78 +++++
  src/base_client/mod.rs             |   2 +
- src/base_client/request_manager.rs |  24 +-
- src/client/mod.rs                  | 149 ++++++++--
+ src/base_client/request_manager.rs |   6 +-
+ src/client/mod.rs                  | 141 ++++++--
  src/client/subscription.rs         |   3 +
- src/client/worker.rs               | 125 ++++++--
+ src/client/worker.rs               | 166 ++++++++--
  src/lib.rs                         |   1 +
  src/sync/mod.rs                    |  13 +-
- src/sync/web_socket_manager.rs     |  90 ++++--
- tests/observation.rs               | 462 +++++++++++++++++++++++++++++
- tests/reconnect.rs                 | 386 ++++++++++++++++++++++--
- 11 files changed, 1213 insertions(+), 104 deletions(-)
+ src/sync/web_socket_manager.rs     |  90 +++--
+ tests/action_reconnect.rs          | 202 ++++++++++++
+ tests/observation.rs               | 462 ++++++++++++++++++++++++++
+ tests/reconnect.rs                 | 510 +++++++++++++++++++++++++++++
+ 12 files changed, 1583 insertions(+), 91 deletions(-)
  create mode 100644 patches/README.md
+ create mode 100644 tests/action_reconnect.rs
  create mode 100644 tests/observation.rs
+ create mode 100644 tests/reconnect.rs
 
 diff --git a/patches/README.md b/patches/README.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..5861951e4b358ced05471e67a2df9b5a85a0fb1c
+index 0000000000000000000000000000000000000000..e4f729acac0a63305753e4d819acdb797a0173d0
 --- /dev/null
 +++ b/patches/README.md
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,78 @@
 +# Maintained Rust client patches
 +
-+The source branch carries two patches over the reviewed upstream base. The orphan
++The source branch carries one observation and shutdown patch over the reviewed upstream base. The orphan
 +`patch-history` branch records their exact upstream commit, ordered mail patches,
 +source IDs and reconstructed result tree.
 +
@@ -71,7 +77,7 @@ index 0000000000000000000000000000000000000000..5861951e4b358ced05471e67a2df9b5a
 +sessions. The server's successful-result lookup determines replay behavior; a stable
 +identity does not add a new client retry policy or extend server retention.
 +
-+Upstream proposal: [PR #17](https://github.com/get-convex/convex-rs/pull/17).
++Session reuse is provided by upstream (#60434).
 +
 +## Ordered observation and joined shutdown
 +
@@ -106,14 +112,30 @@ index 0000000000000000000000000000000000000000..5861951e4b358ced05471e67a2df9b5a
 +shutdown when full. Applications that need every received transition can use the
 +observer and explicitly handle their own bounded queues and lifetime fencing.
 +
++## Action replay containment
++
++Upstream (#59575) fails a sent action on reconnect because the server may
++have executed it. A base client must call `mark_request_sent` for every
++attempted write, including partial writes. Popping a message alone leaves it
++eligible for its first send. The WebSocket transport acknowledges attempted
++writes, and restart rebuilds the queue from tracked requests after auth
++refresh. This preserves unsent actions even across cancelled refreshes.
++An auth change can still fail pending requests to prevent cross-user replay.
++
++Upstream also handles mutation visibility and optimistic updates. The observer
++reports each received transition with pending optimistic updates applied.
++Local optimistic changes and rollbacks alone go to subscription watchers.
++
 +## Verification and distribution
 +
 +Local WebSocket fixtures cover ordered observation, slow/full notification consumers,
 +shutdown ownership, terminal transport failure, mutation completion ordering, late
 +repeated responses, terminal OCC and reconnect replay identity. They do not run a real
-+backend or prove transaction retention or server deduplication retention. The upstream package's testing feature references
-+omitted generated testing modules; the focused fixtures were also exercised through
-+a downstream harness importing the actual SDK sources.
++backend or prove transaction retention or server deduplication retention.
++
++Base-client regressions also cover action failure after handoff, actions still
++queued across repeated reconnects or cancelled auth refresh, completed action
++results, and continued mutation and subscription restoration.
 +
 +Consumers may pin the reviewed source revision or retain an immutable source
 +snapshot. These patches need no crates.io version change, registry publication or
@@ -121,18 +143,18 @@ index 0000000000000000000000000000000000000000..5861951e4b358ced05471e67a2df9b5a
 +updating the maintained source train. Regenerate patch-history with the canonical
 +updater and verify it using that branch's `scripts/apply.sh`.
 diff --git a/src/base_client/mod.rs b/src/base_client/mod.rs
-index 306d5551324e98357f00a3f5aaf0495c467215b0..6f546d333c03552a1c3aec80dcf4f9dc9c300f6b 100644
+index 6dcc93bf5e420d201be41b4c2e17e0d1c6c88bd1..08975b7fe821cc1e60c19b58214b98f8e5b99000 100644
 --- a/src/base_client/mod.rs
 +++ b/src/base_client/mod.rs
-@@ -681,6 +681,7 @@ impl BaseConvexClient {
+@@ -764,6 +764,7 @@ impl BaseConvexClient {
                  let request_id = RequestId::new(request_id);
-                 self.request_manager.update_request(
+                 let completed = self.request_manager.update_request(
                      &request_id,
 +                    RequestId::new(self.next_request_id),
                      RequestType::Mutation,
                      result.into(),
                      ts,
-@@ -714,6 +715,7 @@ impl BaseConvexClient {
+@@ -815,6 +816,7 @@ impl BaseConvexClient {
                  let request_id = RequestId::new(request_id);
                  self.request_manager.update_request(
                      &request_id,
@@ -141,10 +163,17 @@ index 306d5551324e98357f00a3f5aaf0495c467215b0..6f546d333c03552a1c3aec80dcf4f9dc
                      result.into(),
                      None,
 diff --git a/src/base_client/request_manager.rs b/src/base_client/request_manager.rs
-index 8c461354f4f549dcb9a4bf43ef11310fc8c9adc2..b62614402e3f5c61134ef9b2600b557d0cd4ca2c 100644
+index 68bc63c6a1b60cf6d12a763faf296fda45cbec83..0b516c0809c2233945efc9043c60d228d2acf01d 100644
 --- a/src/base_client/request_manager.rs
 +++ b/src/base_client/request_manager.rs
-@@ -83,17 +83,24 @@ impl RequestManager {
+@@ -86,17 +86,21 @@ impl RequestManager {
+     /// Returns whether the request completed immediately (actions and failed
+     /// mutations) rather than waiting for a transition past its timestamp.
+     ///
+-    /// Responses to requests that are no longer tracked or already completed
++    /// Duplicate mutation responses for previously issued IDs
+     /// are ignored. They happen when a mutation is resent after a reconnect:
+     /// the first response is kept, as in the JS client's `request_manager.ts`.
      pub fn update_request(
          &mut self,
          request_id: &RequestId,
@@ -152,48 +181,16 @@ index 8c461354f4f549dcb9a4bf43ef11310fc8c9adc2..b62614402e3f5c61134ef9b2600b557d
          request_type: RequestType,
          value: FunctionResult,
          ts: Option<Timestamp>,
-     ) -> Result<(), ReconnectProtocolReason> {
+     ) -> Result<bool, ReconnectProtocolReason> {
          let Some((request, _)) = self.ongoing_requests.get_mut(request_id) else {
-+            // A reconnect resends retained successful mutations. A transition can
-+            // complete one before its repeated response arrives. Absent earlier
-+            // IDs have completed; IDs not yet issued are still protocol errors.
-+            if request_type == RequestType::Mutation && *request_id < next_request_id {
-+                return Ok(());
++            if *request_id >= next_request_id || request_type != RequestType::Mutation {
++                return Err("Invalid request id from server".into());
 +            }
-             return Err("Invalid request id from server".to_string());
+             tracing::debug!("Ignoring response to request {request_id:?}, which already completed");
+             return Ok(false);
          };
-         if request.typ != request_type {
-             return Err("Mismatched request type from server".to_string());
-         };
--        let errored = matches!(value, FunctionResult::ErrorMessage(_));
-+        let errored = !matches!(value, FunctionResult::Value(_));
-         request.update_value(value);
-         request.update_timestamp(ts);
-         request.status = RequestStatus::Completed;
-@@ -108,16 +115,11 @@ impl RequestManager {
-     pub fn remove_and_notify_completed(&mut self, ts: Timestamp) -> BTreeSet<RequestId> {
-         let mut completed_requests = BTreeSet::new();
-         for (id, (request, _)) in self.ongoing_requests.iter() {
--            let mut is_completed = false;
--            if request.status == RequestStatus::Completed {
--                is_completed = true;
--            }
--            if let Some(request_ts) = request.ts {
--                if request_ts <= ts {
--                    is_completed = true;
--                }
--            }
--            if is_completed {
-+            // Successful mutations must wait until queries have observed their
-+            // commit; an older transition can still be in flight at the response.
-+            if request.status == RequestStatus::Completed
-+                && request.ts.is_some_and(|request_ts| request_ts <= ts)
-+            {
-                 completed_requests.insert(*id);
-             }
-         }
 diff --git a/src/client/mod.rs b/src/client/mod.rs
-index 063cd4487ef0e1ade474ba8dcc706b7cb5b1d13f..b2a122827762392ce9ad2630c229ed0d74c1936d 100644
+index a41d23a2b50f55add580d4921c913cbf1ed82609..1b032db3300f2a21c6223b114792c8cd931713d2 100644
 --- a/src/client/mod.rs
 +++ b/src/client/mod.rs
 @@ -1,6 +1,5 @@
@@ -203,7 +200,7 @@ index 063cd4487ef0e1ade474ba8dcc706b7cb5b1d13f..b2a122827762392ce9ad2630c229ed0d
      future::Future,
      pin::Pin,
      sync::Arc,
-@@ -13,14 +12,26 @@ use convex_sync_types::{
+@@ -14,14 +13,26 @@ use convex_sync_types::{
  };
  #[cfg(doc)]
  use futures::Stream;
@@ -232,7 +229,14 @@ index 063cd4487ef0e1ade474ba8dcc706b7cb5b1d13f..b2a122827762392ce9ad2630c229ed0d
  };
  use tokio_stream::wrappers::BroadcastStream;
  use url::Url;
-@@ -60,6 +71,50 @@ mod worker;
+@@ -57,11 +68,58 @@ use crate::{
+     FunctionResult,
+ };
+ 
++#[cfg(test)]
++mod server_tests;
+ pub mod subscription;
+ mod worker;
  
  const VERSION: Option<&str> = option_env!("CARGO_PKG_VERSION");
  
@@ -241,7 +245,8 @@ index 063cd4487ef0e1ade474ba8dcc706b7cb5b1d13f..b2a122827762392ce9ad2630c229ed0d
 +/// Query results are delivered in protocol order without local coalescing. They
 +/// are consistent snapshots, not a record of every database transaction.
 +pub enum ClientEvent {
-+    /// A completed query-set transition received from the server.
++    /// A completed query-set transition received from the server. Its snapshot
++    /// includes pending optimistic updates. Local changes alone emit no event.
 +    /// Pending subscriptions can have no result yet. Adding a subscriber to a
 +    /// cached query does not itself emit a transition.
 +    QueryResults(QueryResults),
@@ -283,7 +288,7 @@ index 063cd4487ef0e1ade474ba8dcc706b7cb5b1d13f..b2a122827762392ce9ad2630c229ed0d
  /// An asynchronous client to interact with a specific project to perform
  /// mutations and manage query subscriptions using [`tokio`].
  ///
-@@ -89,7 +144,7 @@ const VERSION: Option<&str> = option_env!("CARGO_PKG_VERSION");
+@@ -91,7 +149,7 @@ const VERSION: Option<&str> = option_env!("CARGO_PKG_VERSION");
  /// ## Examples
  /// For example code, please refer to the examples directory.
  pub struct ConvexClient {
@@ -292,7 +297,7 @@ index 063cd4487ef0e1ade474ba8dcc706b7cb5b1d13f..b2a122827762392ce9ad2630c229ed0d
      request_sender: mpsc::UnboundedSender<ClientRequest>,
      watch_receiver: broadcast::Receiver<QueryResults>,
  }
-@@ -99,27 +154,13 @@ pub struct ConvexClient {
+@@ -101,27 +159,13 @@ pub struct ConvexClient {
  impl Clone for ConvexClient {
      fn clone(&self) -> Self {
          Self {
@@ -321,7 +326,7 @@ index 063cd4487ef0e1ade474ba8dcc706b7cb5b1d13f..b2a122827762392ce9ad2630c229ed0d
  impl ConvexClient {
      /// Constructs a new client for communicating with `deployment_url`.
      ///
-@@ -156,24 +197,43 @@ impl ConvexClient {
+@@ -158,24 +202,43 @@ impl ConvexClient {
              response_sender,
              builder.on_state_change,
              client_id.as_str(),
@@ -366,7 +371,7 @@ index 063cd4487ef0e1ade474ba8dcc706b7cb5b1d13f..b2a122827762392ce9ad2630c229ed0d
      /// Subscribe to the results of query `name` called with `args`.
      ///
      /// Returns a [`QuerySubscription`] which implements [`Stream`]<
-@@ -238,12 +298,11 @@ impl ConvexClient {
+@@ -240,12 +303,11 @@ impl ConvexClient {
          name: &str,
          args: BTreeMap<String, Value>,
      ) -> anyhow::Result<FunctionResult> {
@@ -381,7 +386,7 @@ index 063cd4487ef0e1ade474ba8dcc706b7cb5b1d13f..b2a122827762392ce9ad2630c229ed0d
      }
  
      /// Perform a mutation `name` with `args` and return a future
-@@ -318,6 +377,9 @@ impl ConvexClient {
+@@ -392,6 +454,9 @@ impl ConvexClient {
      /// implements [`Stream`]<[`QueryResults`]>.
      /// Each item in the stream contains a consistent view
      /// of the results of all the queries in the query set.
@@ -391,7 +396,7 @@ index 063cd4487ef0e1ade474ba8dcc706b7cb5b1d13f..b2a122827762392ce9ad2630c229ed0d
      ///
      /// Queries can be added to the query set via [`ConvexClient::subscribe`].
      /// Queries can be removed from the query set via dropping the
-@@ -373,7 +435,7 @@ impl ConvexClient {
+@@ -456,7 +521,7 @@ impl ConvexClient {
          });
          self.request_sender
              .send(ClientRequest::Authenticate(fetcher))
@@ -400,7 +405,7 @@ index 063cd4487ef0e1ade474ba8dcc706b7cb5b1d13f..b2a122827762392ce9ad2630c229ed0d
      }
  
      /// Set an auth token fetcher callback for use when calling Convex
-@@ -387,7 +449,7 @@ impl ConvexClient {
+@@ -470,7 +535,7 @@ impl ConvexClient {
      pub async fn set_auth_callback(&mut self, fetcher: Option<AuthTokenFetcher>) {
          self.request_sender
              .send(ClientRequest::Authenticate(fetcher))
@@ -409,7 +414,7 @@ index 063cd4487ef0e1ade474ba8dcc706b7cb5b1d13f..b2a122827762392ce9ad2630c229ed0d
      }
  
      /// Set admin auth for use when calling Convex functions as a deployment
-@@ -409,7 +471,7 @@ impl ConvexClient {
+@@ -492,7 +557,7 @@ impl ConvexClient {
          });
          self.request_sender
              .send(ClientRequest::Authenticate(Some(fetcher)))
@@ -418,7 +423,7 @@ index 063cd4487ef0e1ade474ba8dcc706b7cb5b1d13f..b2a122827762392ce9ad2630c229ed0d
      }
  }
  
-@@ -431,6 +493,7 @@ pub struct ConvexClientBuilder {
+@@ -514,6 +579,7 @@ pub struct ConvexClientBuilder {
      deployment_url: String,
      client_id: Option<String>,
      on_state_change: Option<mpsc::Sender<WebSocketState>>,
@@ -426,7 +431,7 @@ index 063cd4487ef0e1ade474ba8dcc706b7cb5b1d13f..b2a122827762392ce9ad2630c229ed0d
  }
  
  impl ConvexClientBuilder {
-@@ -440,6 +503,7 @@ impl ConvexClientBuilder {
+@@ -523,6 +589,7 @@ impl ConvexClientBuilder {
              deployment_url: deployment_url.to_string(),
              client_id: None,
              on_state_change: None,
@@ -434,7 +439,7 @@ index 063cd4487ef0e1ade474ba8dcc706b7cb5b1d13f..b2a122827762392ce9ad2630c229ed0d
          }
      }
  
-@@ -450,12 +514,32 @@ impl ConvexClientBuilder {
+@@ -533,12 +600,32 @@ impl ConvexClientBuilder {
      }
  
      /// Set a channel to be notified of changes to the WebSocket connection
@@ -468,49 +473,11 @@ index 063cd4487ef0e1ade474ba8dcc706b7cb5b1d13f..b2a122827762392ce9ad2630c229ed0d
      /// Build the [`ConvexClient`] with the configured options.
      ///
      /// ```no_run
-@@ -502,7 +586,10 @@ pub mod tests {
-         mpsc,
-     };
- 
--    use super::ConvexClient;
-+    use super::{
-+        ClientWorker,
-+        ConvexClient,
-+    };
-     use crate::{
-         base_client::FunctionResult,
-         client::{
-@@ -537,20 +624,24 @@ pub mod tests {
-                 response_sender,
-                 None,
-                 "rust-0.0.1",
-+                None,
-             )
-             .await?;
-             let base_client = BaseConvexClient::new();
- 
-+            let (shutdown, shutdown_receiver) = tokio::sync::watch::channel(false);
-             let listen_handle = tokio::spawn(worker(
-                 response_receiver,
-                 request_receiver,
-                 watch_sender,
-                 base_client,
-                 test_protocol.clone(),
-+                None,
-+                shutdown_receiver,
-             ));
- 
-             let client = ConvexClient {
--                listen_handle: Some(Arc::new(listen_handle)),
-+                worker: Arc::new(ClientWorker::new(listen_handle, shutdown)),
-                 request_sender,
-                 watch_receiver,
-             };
 diff --git a/src/client/subscription.rs b/src/client/subscription.rs
-index 0f3b47868435a26f11e1ce6c22c199880aa699fa..a125ae641ae3b4a6be288883702b43d8fc226fb7 100644
+index febb0848a927d1ba3afa0941dceb2d423279e0f4..7182f5221e25e7ba745b2fcffa95ba6cf32467b2 100644
 --- a/src/client/subscription.rs
 +++ b/src/client/subscription.rs
-@@ -112,6 +112,9 @@ impl Stream for QuerySubscription {
+@@ -240,6 +240,9 @@ impl Stream for QueryStateStream {
  /// implements [`Stream`]<[`QueryResults`]>.
  /// Each item in the stream contains a consistent view
  /// of the results of all the queries in the query set.
@@ -521,7 +488,7 @@ index 0f3b47868435a26f11e1ce6c22c199880aa699fa..a125ae641ae3b4a6be288883702b43d8
  /// Queries can be added to the query set via [`ConvexClient::subscribe`].
  /// Queries can be removed from the query set via dropping the
 diff --git a/src/client/worker.rs b/src/client/worker.rs
-index 658dd951f0ed741ab6e9b738e6e76c38300c602e..41f39110954b42e3588ecf4ba091ccf2d1214f1d 100644
+index b0838b363a9bfdde658923ad95e80119a1faeeea..b9f0f471f08ba3287f26bb33fc1130ef8b9a84a0 100644
 --- a/src/client/worker.rs
 +++ b/src/client/worker.rs
 @@ -1,6 +1,11 @@
@@ -537,8 +504,8 @@ index 658dd951f0ed741ab6e9b738e6e76c38300c602e..41f39110954b42e3588ecf4ba091ccf2
      time::Duration,
  };
  
-@@ -8,10 +13,15 @@ use convex_sync_types::{
-     backoff::Backoff,
+@@ -9,10 +14,15 @@ use convex_sync_types::{
+     ClientMessage,
      UdfPath,
  };
 -use tokio::sync::{
@@ -557,7 +524,7 @@ index 658dd951f0ed741ab6e9b738e6e76c38300c602e..41f39110954b42e3588ecf4ba091ccf2
  };
  use tokio_stream::wrappers::BroadcastStream;
  
-@@ -22,6 +32,8 @@ use crate::{
+@@ -25,6 +35,8 @@ use crate::{
          SubscriberId,
      },
      client::{
@@ -566,7 +533,7 @@ index 658dd951f0ed741ab6e9b738e6e76c38300c602e..41f39110954b42e3588ecf4ba091ccf2
          QueryResults,
          QuerySubscription,
      },
-@@ -30,6 +42,7 @@ use crate::{
+@@ -33,6 +45,7 @@ use crate::{
          ReconnectProtocolReason,
          ReconnectRequest,
          SyncProtocol,
@@ -574,13 +541,13 @@ index 658dd951f0ed741ab6e9b738e6e76c38300c602e..41f39110954b42e3588ecf4ba091ccf2
      },
      value::Value,
      FunctionResult,
-@@ -76,13 +89,63 @@ pub struct UnsubscribeRequest {
+@@ -82,13 +95,63 @@ pub struct UnsubscribeRequest {
      pub subscriber_id: SubscriberId,
  }
  
 -pub async fn worker<T: SyncProtocol>(
 +pub fn worker<T: SyncProtocol>(
-+    protocol_response_receiver: mpsc::Receiver<ProtocolResponse>,
++    protocol_response_receiver: mpsc::UnboundedReceiver<ProtocolResponse>,
 +    client_request_receiver: mpsc::UnboundedReceiver<ClientRequest>,
 +    watch_sender: broadcast::Sender<QueryResults>,
 +    base_client: BaseConvexClient,
@@ -629,7 +596,7 @@ index 658dd951f0ed741ab6e9b738e6e76c38300c602e..41f39110954b42e3588ecf4ba091ccf2
 +}
 +
 +async fn run<T: SyncProtocol>(
-     mut protocol_response_receiver: mpsc::Receiver<ProtocolResponse>,
+     mut protocol_response_receiver: mpsc::UnboundedReceiver<ProtocolResponse>,
      mut client_request_receiver: mpsc::UnboundedReceiver<ClientRequest>,
      mut watch_sender: broadcast::Sender<QueryResults>,
      mut base_client: BaseConvexClient,
@@ -641,7 +608,7 @@ index 658dd951f0ed741ab6e9b738e6e76c38300c602e..41f39110954b42e3588ecf4ba091ccf2
      let mut backoff = Backoff::new(INITIAL_BACKOFF, MAX_BACKOFF);
      loop {
          let e = loop {
-@@ -91,15 +154,23 @@ pub async fn worker<T: SyncProtocol>(
+@@ -97,15 +160,23 @@ pub async fn worker<T: SyncProtocol>(
                  &mut client_request_receiver,
                  &mut watch_sender,
                  &mut base_client,
@@ -667,7 +634,23 @@ index 658dd951f0ed741ab6e9b738e6e76c38300c602e..41f39110954b42e3588ecf4ba091ccf2
          let delay = backoff.fail(&mut rand::rng());
          tracing::error!(
              "Convex Client Worker failed: {e:?}. Backing off for {delay:?} and retrying."
-@@ -128,7 +199,8 @@ async fn _worker_once<T: SyncProtocol>(
+@@ -124,9 +195,12 @@ pub async fn worker<T: SyncProtocol>(
+             .await;
+         // Drop responses from the old connection, which would otherwise be
+         // applied to the state reset for the new one.
+-        while let Some(protocol_response) = protocol_response_receiver.recv().await {
+-            if matches!(protocol_response, ProtocolResponse::ReconnectStarted) {
+-                break;
++        loop {
++            match protocol_response_receiver.recv().await {
++                Some(ProtocolResponse::ReconnectStarted) => break,
++                Some(_) => continue,
++                // No transport remains to send the new session's requests.
++                None => return,
+             }
+         }
+         // Notify watchers of rolled back optimistic updates.
+@@ -144,7 +218,8 @@ async fn _worker_once<T: SyncProtocol>(
      watch_sender: &mut broadcast::Sender<QueryResults>,
      base_client: &mut BaseConvexClient,
      protocol_manager: &mut T,
@@ -677,7 +660,7 @@ index 658dd951f0ed741ab6e9b738e6e76c38300c602e..41f39110954b42e3588ecf4ba091ccf2
      // If there are any outgoing messages to flush (e.g. from an outer reconnect),
      // do so first.
      communicate(
-@@ -136,12 +208,18 @@ async fn _worker_once<T: SyncProtocol>(
+@@ -152,12 +227,18 @@ async fn _worker_once<T: SyncProtocol>(
          protocol_response_receiver,
          watch_sender,
          protocol_manager,
@@ -698,7 +681,7 @@ index 658dd951f0ed741ab6e9b738e6e76c38300c602e..41f39110954b42e3588ecf4ba091ccf2
          }
          Some(client_request) = client_request_receiver.recv() => {
              match client_request {
-@@ -157,6 +235,7 @@ async fn _worker_once<T: SyncProtocol>(
+@@ -173,6 +254,7 @@ async fn _worker_once<T: SyncProtocol>(
                          protocol_response_receiver,
                          watch_sender,
                          protocol_manager,
@@ -706,23 +689,63 @@ index 658dd951f0ed741ab6e9b738e6e76c38300c602e..41f39110954b42e3588ecf4ba091ccf2
                      )
                      .await?;
  
-@@ -181,6 +260,7 @@ async fn _worker_once<T: SyncProtocol>(
-                             protocol_response_receiver,
-                             watch_sender,
-                             protocol_manager,
-+                            observer,
-                         )
-                         .await?;
+@@ -201,21 +283,23 @@ async fn _worker_once<T: SyncProtocol>(
+                         Ok(started) => started,
+                         Err(e) => {
+                             let _ = tx.send(Err(e));
+-                            return Ok(());
++                            return Ok(ControlFlow::Continue(()));
+                         },
+                     };
+                     if let Some(optimistic_results) = optimistic_results {
+                         // Notify watchers of the optimistic query results
+                         let _ = watch_sender.send(optimistic_results);
+                     }
+-                        communicate(
+-                            base_client,
+-                            protocol_response_receiver,
+-                            watch_sender,
+-                            protocol_manager,
+-                        )
+-                        .await?;
++                    // Keep the receiver attached if a disconnect interrupts the flush.
+                     let _ = tx.send(Ok(result_receiver));
++                    communicate(
++                        base_client,
++                        protocol_response_receiver,
++                        watch_sender,
++                        protocol_manager,
++                        observer,
++                    )
++                    .await?;
+                 },
+                 ClientRequest::Action(action, tx) => {
+                     let ActionRequest {
+@@ -224,14 +308,16 @@ async fn _worker_once<T: SyncProtocol>(
+                     } = action;
+                     let result_receiver = base_client
+                         .action(udf_path, args);
+-                        communicate(
+-                            base_client,
+-                            protocol_response_receiver,
+-                            watch_sender,
+-                            protocol_manager,
+-                        )
+-                        .await?;
++                    // Keep the receiver attached if a disconnect interrupts the flush.
                      let _ = tx.send(result_receiver);
-@@ -197,6 +277,7 @@ async fn _worker_once<T: SyncProtocol>(
-                             protocol_response_receiver,
-                             watch_sender,
-                             protocol_manager,
-+                            observer,
-                         )
-                         .await?;
-                     let _ = tx.send(result_receiver);
-@@ -209,6 +290,7 @@ async fn _worker_once<T: SyncProtocol>(
++                    communicate(
++                        base_client,
++                        protocol_response_receiver,
++                        watch_sender,
++                        protocol_manager,
++                        observer,
++                    )
++                    .await?;
+                 },
+                 ClientRequest::Unsubscribe(unsubscribe) => {
+                     let UnsubscribeRequest {subscriber_id} = unsubscribe;
+@@ -243,6 +329,7 @@ async fn _worker_once<T: SyncProtocol>(
                          protocol_response_receiver,
                          watch_sender,
                          protocol_manager,
@@ -730,7 +753,7 @@ index 658dd951f0ed741ab6e9b738e6e76c38300c602e..41f39110954b42e3588ecf4ba091ccf2
                      )
                      .await?;
                  },
-@@ -219,16 +301,14 @@ async fn _worker_once<T: SyncProtocol>(
+@@ -253,16 +340,14 @@ async fn _worker_once<T: SyncProtocol>(
                          protocol_response_receiver,
                          watch_sender,
                          protocol_manager,
@@ -749,26 +772,23 @@ index 658dd951f0ed741ab6e9b738e6e76c38300c602e..41f39110954b42e3588ecf4ba091ccf2
  }
  
  /// Flush all messages to the protocol while processing server mesages.
-@@ -237,6 +317,7 @@ async fn communicate<P: SyncProtocol>(
-     protocol_response_receiver: &mut mpsc::Receiver<ProtocolResponse>,
+@@ -271,13 +356,14 @@ async fn communicate<P: SyncProtocol>(
+     protocol_response_receiver: &mut mpsc::UnboundedReceiver<ProtocolResponse>,
      watch_sender: &mut broadcast::Sender<QueryResults>,
      protocol: &mut P,
 +    observer: Option<&ClientObserver>,
  ) -> Result<(), ReconnectProtocolReason> {
-     while let Some(modification) = base_client.pop_next_message() {
-         let mut send_future = protocol.send(modification);
-@@ -246,7 +327,9 @@ async fn communicate<P: SyncProtocol>(
-                // Keep processing protocol responses while waiting so that we
-                // don't deadlock with the websocket worker.
-                Some(protocol_response) = protocol_response_receiver.recv() => {
--                   handle_protocol_response(base_client, watch_sender, protocol_response)?;
-+                   handle_protocol_response(
-+                       base_client, watch_sender, protocol_response, observer,
-+                   )?;
-                }
-             }
+     loop {
+         // Handle responses that arrived during the last send, so after an
+         // error the remaining messages are resent after the reconnect rather
+         // than written to a failed connection.
+         while let Ok(protocol_response) = protocol_response_receiver.try_recv() {
+-            handle_protocol_response(base_client, watch_sender, protocol_response)?;
++            handle_protocol_response(base_client, watch_sender, protocol_response, observer)?;
          }
-@@ -258,10 +341,16 @@ fn handle_protocol_response(
+         let Some(modification) = base_client.pop_next_message() else {
+             return Ok(());
+@@ -300,10 +386,18 @@ fn handle_protocol_response(
      base_client: &mut BaseConvexClient,
      watch_sender: &mut broadcast::Sender<QueryResults>,
      protocol_response: ProtocolResponse,
@@ -776,8 +796,10 @@ index 658dd951f0ed741ab6e9b738e6e76c38300c602e..41f39110954b42e3588ecf4ba091ccf2
  ) -> Result<(), ReconnectProtocolReason> {
      match protocol_response {
          ProtocolResponse::ServerMessage(msg) => {
++            let transition = matches!(msg, crate::sync::ServerMessage::Transition { .. });
              if let Some(subscriber_id_to_latest_value) = base_client.receive_message(msg)? {
-+                if let Some(observer) = observer {
++                // Optimistic rollback can publish results without a server transition.
++                if let (true, Some(observer)) = (transition, observer) {
 +                    observer(ClientEvent::QueryResults(
 +                        subscriber_id_to_latest_value.clone(),
 +                    ));
@@ -786,11 +808,11 @@ index 658dd951f0ed741ab6e9b738e6e76c38300c602e..41f39110954b42e3588ecf4ba091ccf2
                  let _ = watch_sender.send(subscriber_id_to_latest_value);
              }
 diff --git a/src/lib.rs b/src/lib.rs
-index f87b14bc321c18511b1f80a77f9acfc3c05af77b..d36d792b3d8dffff106853bed9224f92fe09b034 100644
+index 5aee488c99df02ad529f769835d88ba7f02f5763..68270dd8398d42e68d8f38ac913a0804bbab1d4c 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -55,6 +55,7 @@ pub use client::{
-         QuerySetSubscription,
+         QueryStateStream,
          QuerySubscription,
      },
 +    ClientEvent,
@@ -798,7 +820,7 @@ index f87b14bc321c18511b1f80a77f9acfc3c05af77b..d36d792b3d8dffff106853bed9224f92
      ConvexClientBuilder,
  };
 diff --git a/src/sync/mod.rs b/src/sync/mod.rs
-index d61d360897cc465155be044f22f1fb335ae47faa..d66271983ea9e1e8b9b8585901f2e8cebf76bf1c 100644
+index 8beb44737acb2dfebf5016891af2377bf3accba6..92b7548077d95b5274c84a93beb1a10a2337e678 100644
 --- a/src/sync/mod.rs
 +++ b/src/sync/mod.rs
 @@ -6,7 +6,10 @@ use convex_sync_types::{
@@ -811,10 +833,10 @@ index d61d360897cc465155be044f22f1fb335ae47faa..d66271983ea9e1e8b9b8585901f2e8ce
 +    value::Value,
 +};
  
- #[cfg(any(test, feature = "testing"))]
- pub mod testing;
-@@ -30,8 +33,8 @@ pub enum ProtocolResponse {
-     Failure,
+ pub mod web_socket_manager;
+ 
+@@ -31,8 +34,8 @@ pub enum ProtocolResponse {
+     ReconnectStarted,
  }
  
 -#[derive(Debug)]
@@ -823,12 +845,16 @@ index d61d360897cc465155be044f22f1fb335ae47faa..d66271983ea9e1e8b9b8585901f2e8ce
  pub enum WebSocketState {
      /// The WebSocket is open and connected
      Connected,
-@@ -46,7 +49,13 @@ pub trait SyncProtocol: Send + Sized {
-         on_response: mpsc::Sender<ProtocolResponse>,
+@@ -49,6 +52,7 @@ pub trait SyncProtocol: Send + Sized {
+         on_response: mpsc::UnboundedSender<ProtocolResponse>,
          on_state_change: Option<mpsc::Sender<WebSocketState>>,
          client_id: &str,
 +        observer: Option<ClientObserver>,
      ) -> anyhow::Result<Self>;
+     /// Send `message` on the WebSocket. Returns once the message was written,
+     /// or once a write was attempted and failed, since part of the message
+@@ -56,4 +60,9 @@ pub trait SyncProtocol: Send + Sized {
+     /// message was dropped without being written.
      async fn send(&mut self, message: ClientMessage) -> anyhow::Result<()>;
      async fn reconnect(&mut self, request: ReconnectRequest);
 +
@@ -838,7 +864,7 @@ index d61d360897cc465155be044f22f1fb335ae47faa..d66271983ea9e1e8b9b8585901f2e8ce
 +    }
  }
 diff --git a/src/sync/web_socket_manager.rs b/src/sync/web_socket_manager.rs
-index 95930cb27ebae65d4bc4dc5df069681cf783f132..697cc65fdbada73daa5c40a600e838e6993d3b0e 100644
+index a23017a1abd8245271a8daad38770ecbca3eb18b..776511311a300f8510522bdca8b9af7147ef6313 100644
 --- a/src/sync/web_socket_manager.rs
 +++ b/src/sync/web_socket_manager.rs
 @@ -1,5 +1,5 @@
@@ -873,14 +899,14 @@ index 95930cb27ebae65d4bc4dc5df069681cf783f132..697cc65fdbada73daa5c40a600e838e6
  const INITIAL_BACKOFF: Duration = Duration::from_millis(100);
 @@ -75,16 +81,24 @@ struct WebSocketWorker {
      ws_url: Url,
-     on_response: mpsc::Sender<ProtocolResponse>,
+     on_response: mpsc::UnboundedSender<ProtocolResponse>,
      on_state_change: Option<mpsc::Sender<WebSocketState>>,
 +    observer: Option<ClientObserver>,
      internal_receiver: Fuse<UnboundedReceiverStream<WebSocketRequest>>,
      ping_ticker: Interval,
      connection_count: u32,
-     session_id: SessionId,
      backoff: Backoff,
+     session_id: SessionId,
  }
 +impl Drop for WebSocketWorker {
 +    fn drop(&mut self) {
@@ -898,7 +924,7 @@ index 95930cb27ebae65d4bc4dc5df069681cf783f132..697cc65fdbada73daa5c40a600e838e6
  impl Drop for WebSocketManager {
      fn drop(&mut self) {
 @@ -99,17 +113,18 @@ impl SyncProtocol for WebSocketManager {
-         on_response: mpsc::Sender<ProtocolResponse>,
+         on_response: mpsc::UnboundedSender<ProtocolResponse>,
          on_state_change: Option<mpsc::Sender<WebSocketState>>,
          client_id: &str,
 +        observer: Option<ClientObserver>,
@@ -950,7 +976,7 @@ index 95930cb27ebae65d4bc4dc5df069681cf783f132..697cc65fdbada73daa5c40a600e838e6
 +
      async fn run(
          ws_url: Url,
-         on_response: mpsc::Sender<ProtocolResponse>,
+         on_response: mpsc::UnboundedSender<ProtocolResponse>,
          on_state_change: Option<mpsc::Sender<WebSocketState>>,
 +        observer: Option<ClientObserver>,
          internal_receiver: mpsc::UnboundedReceiver<WebSocketRequest>,
@@ -993,8 +1019,8 @@ index 95930cb27ebae65d4bc4dc5df069681cf783f132..697cc65fdbada73daa5c40a600e838e6
                      // WS worker exited cleanly because it got a request to reconnect
                      tracing::debug!("Reconnecting websocket due to {}", reconnect.reason);
                      last_close_reason = reconnect.reason;
-@@ -197,12 +230,16 @@ impl WebSocketWorker {
-             let _ = worker.on_response.send(ProtocolResponse::Failure).await;
+@@ -198,12 +231,16 @@ impl WebSocketWorker {
+             let _ = worker.on_response.send(ProtocolResponse::Failure);
              tracing::debug!("Waiting for base client to acknowledge reconnect");
              loop {
 -                let request = worker.internal_receiver.next().await;
@@ -1010,9 +1036,9 @@ index 95930cb27ebae65d4bc4dc5df069681cf783f132..697cc65fdbada73daa5c40a600e838e6
 -                if let Some(WebSocketRequest::Reconnect(reconnect)) = request {
 +                if let WebSocketRequest::Reconnect(reconnect) = request {
                      max_observed_timestamp = reconnect.max_observed_timestamp;
+                     let _ = worker.on_response.send(ProtocolResponse::ReconnectStarted);
                      break;
-                 }
-@@ -220,7 +257,7 @@ impl WebSocketWorker {
+@@ -222,7 +259,7 @@ impl WebSocketWorker {
          last_close_reason: String,
          max_seen_transition: Option<Timestamp>,
          client_id: &str,
@@ -1021,7 +1047,7 @@ index 95930cb27ebae65d4bc4dc5df069681cf783f132..697cc65fdbada73daa5c40a600e838e6
          let verb = if self.connection_count == 0 {
              "connect"
          } else {
-@@ -237,9 +274,7 @@ impl WebSocketWorker {
+@@ -239,9 +276,7 @@ impl WebSocketWorker {
          )
          .await?;
          tracing::debug!("completed websocket {verb} to {}", self.ws_url);
@@ -1032,7 +1058,7 @@ index 95930cb27ebae65d4bc4dc5df069681cf783f132..697cc65fdbada73daa5c40a600e838e6
  
          loop {
              select_biased! {
-@@ -282,7 +317,10 @@ impl WebSocketWorker {
+@@ -284,7 +319,10 @@ impl WebSocketWorker {
                          },
                      }
                  },
@@ -1044,9 +1070,9 @@ index 95930cb27ebae65d4bc4dc5df069681cf783f132..697cc65fdbada73daa5c40a600e838e6
                      match request {
                          WebSocketRequest::SendMessage(message, sender) => {
                              tracing::debug!("Sending {message:?}");
-@@ -290,7 +328,9 @@ impl WebSocketWorker {
-                             internal.send_worker(msg.clone()).await?;
+@@ -295,7 +333,9 @@ impl WebSocketWorker {
                              let _ = sender.send(());
+                             result?;
                          },
 -                        WebSocketRequest::Reconnect(reason) => return Ok(reason),
 +                        WebSocketRequest::Reconnect(reason) => {
@@ -1055,6 +1081,214 @@ index 95930cb27ebae65d4bc4dc5df069681cf783f132..697cc65fdbada73daa5c40a600e838e6
                      };
                  }
              };
+diff --git a/tests/action_reconnect.rs b/tests/action_reconnect.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6713e7203f93c193c1eb3836bbb8552607fa6612
+--- /dev/null
++++ b/tests/action_reconnect.rs
+@@ -0,0 +1,202 @@
++use std::{
++    collections::BTreeMap,
++    sync::atomic::{
++        AtomicBool,
++        Ordering,
++    },
++    task::Poll,
++};
++
++use convex::{
++    base_client::BaseConvexClient,
++    FunctionResult,
++    Value,
++};
++use convex_sync_types::{
++    AuthenticationToken,
++    ClientMessage,
++    ErrorPayload,
++    LogLinesMessage,
++    ServerMessage,
++    StateVersion,
++    Timestamp,
++};
++use tokio::sync::oneshot::error::TryRecvError;
++
++#[tokio::test]
++async fn reconnect_fails_in_flight_actions_but_replays_mutations_and_queries() -> anyhow::Result<()>
++{
++    let mut client = BaseConvexClient::new();
++    client.subscribe("test:query".parse()?, BTreeMap::new());
++    let mut action = client.action("test:action".parse()?, BTreeMap::new());
++    let mut mutation = client.mutation("test:mutation".parse()?, BTreeMap::new());
++    let original = std::iter::from_fn(|| client.pop_next_message()).collect::<Vec<_>>();
++    client.mark_request_sent(0);
++    let original_mutation = original
++        .iter()
++        .find(|message| matches!(message, ClientMessage::Mutation { .. }))
++        .unwrap();
++
++    assert!(client.resend_ongoing_queries_mutations().await.is_none());
++
++    assert_eq!(
++        action.try_recv()?,
++        FunctionResult::ErrorMessage("Connection lost while action was in flight".into())
++    );
++    assert_eq!(mutation.try_recv(), Err(TryRecvError::Empty));
++    let Some(ClientMessage::ModifyQuerySet {
++        new_version,
++        modifications,
++        ..
++    }) = client.pop_next_message()
++    else {
++        panic!("Expected restored query subscriptions");
++    };
++    assert_eq!(modifications.len(), 1);
++    assert_eq!(client.pop_next_message().as_ref(), Some(original_mutation));
++    assert!(client.pop_next_message().is_none());
++
++    // A further reconnect must still replay the mutation and cannot resurrect
++    // the failed action. Its original receiver can complete normally afterward.
++    assert!(client.resend_ongoing_queries_mutations().await.is_none());
++    assert!(matches!(
++        client.pop_next_message(),
++        Some(ClientMessage::ModifyQuerySet { .. })
++    ));
++    assert_eq!(client.pop_next_message().as_ref(), Some(original_mutation));
++    assert!(client.pop_next_message().is_none());
++    let ClientMessage::Mutation { request_id, .. } = original_mutation else {
++        unreachable!();
++    };
++    let ts = Timestamp::try_from(1_i64)?;
++    client
++        .receive_message(ServerMessage::MutationResponse {
++            request_id: *request_id,
++            result: Ok(Value::Int64(1)),
++            ts: Some(ts),
++            log_lines: LogLinesMessage(vec![]),
++        })
++        .unwrap();
++    let mut end_version = StateVersion::initial();
++    end_version.query_set = new_version;
++    end_version.ts = ts;
++    client
++        .receive_message(ServerMessage::Transition {
++            start_version: StateVersion::initial(),
++            end_version,
++            modifications: vec![],
++            client_clock_skew: None,
++            server_ts: None,
++        })
++        .unwrap();
++    assert_eq!(mutation.try_recv()?, FunctionResult::Value(Value::Int64(1)));
++    Ok(())
++}
++
++#[tokio::test]
++async fn queued_action_survives_reconnects_until_handed_to_transport() -> anyhow::Result<()> {
++    let mut client = BaseConvexClient::new();
++    let mut action = client.action("test:action".parse()?, BTreeMap::new());
++
++    for _ in 0..3 {
++        assert!(client.resend_ongoing_queries_mutations().await.is_none());
++        // A connection failure interrupts the drain before the action is popped.
++        assert!(matches!(
++            client.pop_next_message(),
++            Some(ClientMessage::ModifyQuerySet { .. })
++        ));
++        assert_eq!(action.try_recv(), Err(TryRecvError::Empty));
++    }
++    assert!(matches!(
++        client.pop_next_message(),
++        Some(ClientMessage::Action { request_id: 0, .. })
++    ));
++    client.mark_request_sent(0);
++    assert!(client.pop_next_message().is_none());
++
++    assert!(client.resend_ongoing_queries_mutations().await.is_none());
++    assert_eq!(
++        action.try_recv()?,
++        FunctionResult::ErrorMessage("Connection lost while action was in flight".into())
++    );
++    assert!(std::iter::from_fn(|| client.pop_next_message())
++        .all(|message| !matches!(message, ClientMessage::Action { .. })));
++    Ok(())
++}
++
++#[tokio::test]
++async fn cancelled_auth_refresh_preserves_queued_action() -> anyhow::Result<()> {
++    let mut client = BaseConvexClient::new();
++    let first_refresh = AtomicBool::new(true);
++    client
++        .set_auth_fetcher(Some(Box::new(move |force_refresh| {
++            let wait = force_refresh && first_refresh.swap(false, Ordering::SeqCst);
++            Box::pin(async move {
++                if wait {
++                    std::future::pending::<()>().await;
++                }
++                Ok(AuthenticationToken::User("test-token".into()))
++            })
++        })))
++        .await;
++    assert!(matches!(
++        client.pop_next_message(),
++        Some(ClientMessage::Authenticate { .. })
++    ));
++    let mut action = client.action("test:action".parse()?, BTreeMap::new());
++
++    let mut restart = Box::pin(client.resend_ongoing_queries_mutations());
++    assert!(matches!(futures::poll!(&mut restart), Poll::Pending));
++    drop(restart);
++    assert!(client.resend_ongoing_queries_mutations().await.is_none());
++
++    assert_eq!(action.try_recv(), Err(TryRecvError::Empty));
++    assert!(matches!(
++        client.pop_next_message(),
++        Some(ClientMessage::Authenticate { .. })
++    ));
++    assert!(matches!(
++        client.pop_next_message(),
++        Some(ClientMessage::ModifyQuerySet { .. })
++    ));
++    let Some(ClientMessage::Action { request_id: 0, .. }) = client.pop_next_message() else {
++        panic!("Expected the action's first send after cancelled auth refresh");
++    };
++    assert!(client.pop_next_message().is_none());
++    client
++        .receive_message(ServerMessage::ActionResponse {
++            request_id: 0,
++            result: Ok(Value::Int64(9)),
++            log_lines: LogLinesMessage(vec![]),
++        })
++        .unwrap();
++    assert_eq!(action.try_recv()?, FunctionResult::Value(Value::Int64(9)));
++    Ok(())
++}
++
++#[tokio::test]
++async fn completed_action_keeps_its_result_across_reconnect() -> anyhow::Result<()> {
++    for result in [
++        Ok(Value::Int64(7)),
++        Err(ErrorPayload::Message("Action failed".to_string())),
++    ] {
++        let mut client = BaseConvexClient::new();
++        let mut action = client.action("test:action".parse()?, BTreeMap::new());
++        let Some(ClientMessage::Action { request_id, .. }) = client.pop_next_message() else {
++            panic!("Expected action request");
++        };
++        client
++            .receive_message(ServerMessage::ActionResponse {
++                request_id,
++                result: result.clone(),
++                log_lines: LogLinesMessage(vec![]),
++            })
++            .unwrap();
++
++        assert!(client.resend_ongoing_queries_mutations().await.is_none());
++        assert_eq!(action.try_recv()?, FunctionResult::from(result));
++        assert!(std::iter::from_fn(|| client.pop_next_message())
++            .all(|message| !matches!(message, ClientMessage::Action { .. })));
++    }
++    Ok(())
++}
 diff --git a/tests/observation.rs b/tests/observation.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..e6810553097c0285d5aa9cf0ed3e5768d7a893dc
@@ -1524,70 +1758,98 @@ index 0000000000000000000000000000000000000000..e6810553097c0285d5aa9cf0ed3e5768
 +    .await?
 +}
 diff --git a/tests/reconnect.rs b/tests/reconnect.rs
-index d048d3a87adf3a8c9d52732e775b9ef016b73d66..8d7a78bcfa6403bc5df1c0181c4502e618deda7e 100644
---- a/tests/reconnect.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8d7a78bcfa6403bc5df1c0181c4502e618deda7e
+--- /dev/null
 +++ b/tests/reconnect.rs
-@@ -5,11 +5,15 @@ use std::{
- 
- use anyhow::Context;
- use convex::{
+@@ -0,0 +1,510 @@
++use std::{
++    collections::BTreeMap,
++    time::Duration,
++};
++
++use anyhow::Context;
++use convex::{
 +    base_client::BaseConvexClient,
 +    ClientEvent,
-     ConvexClient,
++    ConvexClient,
 +    ConvexClientBuilder,
-     FunctionResult,
-     Value,
- };
- use convex_sync_types::{
++    FunctionResult,
++    Value,
++};
++use convex_sync_types::{
 +    types::ErrorPayload,
-     ClientMessage,
-     LogLinesMessage,
-     ServerMessage,
-@@ -26,6 +30,7 @@ use tokio::{
-         TcpListener,
-         TcpStream,
-     },
++    ClientMessage,
++    LogLinesMessage,
++    ServerMessage,
++    SessionId,
++    StateVersion,
++    Timestamp,
++};
++use futures::{
++    SinkExt,
++    StreamExt,
++};
++use tokio::{
++    net::{
++        TcpListener,
++        TcpStream,
++    },
 +    sync::mpsc,
-     time::timeout,
- };
- use tokio_tungstenite::{
-@@ -45,18 +50,24 @@ async fn receive_message(socket: &mut WebSocketStream<TcpStream>) -> anyhow::Res
- 
- async fn accept_connection(
-     listener: &TcpListener,
--) -> anyhow::Result<(WebSocketStream<TcpStream>, SessionId, u32)> {
++    time::timeout,
++};
++use tokio_tungstenite::{
++    accept_async,
++    tungstenite::Message,
++    WebSocketStream,
++};
++use uuid::Uuid;
++
++async fn receive_message(socket: &mut WebSocketStream<TcpStream>) -> anyhow::Result<ClientMessage> {
++    let message = socket.next().await.context("Client disconnected")??;
++    let Message::Text(text) = message else {
++        anyhow::bail!("Expected a text message, got {message:?}");
++    };
++    serde_json::from_str::<serde_json::Value>(&text)?.try_into()
++}
++
++async fn accept_connection(
++    listener: &TcpListener,
 +) -> anyhow::Result<(
 +    WebSocketStream<TcpStream>,
 +    SessionId,
 +    u32,
 +    Option<Timestamp>,
 +)> {
-     let (stream, _) = listener.accept().await?;
-     let mut socket = accept_async(stream).await?;
-     let ClientMessage::Connect {
-         session_id,
-         connection_count,
++    let (stream, _) = listener.accept().await?;
++    let mut socket = accept_async(stream).await?;
++    let ClientMessage::Connect {
++        session_id,
++        connection_count,
 +        max_observed_timestamp,
-         ..
-     } = receive_message(&mut socket).await?
-     else {
-         anyhow::bail!("Expected Connect as the first message");
-     };
--    Ok((socket, session_id, connection_count))
++        ..
++    } = receive_message(&mut socket).await?
++    else {
++        anyhow::bail!("Expected Connect as the first message");
++    };
 +    Ok((socket, session_id, connection_count, max_observed_timestamp))
- }
- 
- #[tokio::test]
-@@ -70,17 +81,35 @@ async fn mutation_is_deduplicated_after_losing_responses() -> anyhow::Result<()>
-             let mut counter = 0_i64;
-             let mut sessions = Vec::new();
-             let mut mutations = Vec::new();
--            for attempt in 0..3 {
--                let (mut socket, session_id, connection_count) =
++}
++
++#[tokio::test]
++async fn mutation_is_deduplicated_after_losing_responses() -> anyhow::Result<()> {
++    timeout(Duration::from_secs(10), async {
++        let listener = TcpListener::bind("127.0.0.1:0").await?;
++        let mut client = ConvexClient::new(&format!("http://{}", listener.local_addr()?)).await?;
++
++        let server = async {
++            let mut committed = BTreeMap::new();
++            let mut counter = 0_i64;
++            let mut sessions = Vec::new();
++            let mut mutations = Vec::new();
 +            for attempt in 0..4 {
 +                let (mut socket, session_id, connection_count, observed_ts) =
-                     accept_connection(&listener).await?;
-                 assert_eq!(connection_count, attempt);
++                    accept_connection(&listener).await?;
++                assert_eq!(connection_count, attempt);
 +                assert_eq!(
 +                    observed_ts,
 +                    if attempt == 3 {
@@ -1596,14 +1858,13 @@ index d048d3a87adf3a8c9d52732e775b9ef016b73d66..8d7a78bcfa6403bc5df1c0181c4502e6
 +                        None
 +                    }
 +                );
-                 sessions.push(session_id);
- 
-                 let mut version = StateVersion::initial();
++                sessions.push(session_id);
++
++                let mut version = StateVersion::initial();
 +                let mut restored_query_sets = 0;
-                 let request_id = loop {
-                     let message = receive_message(&mut socket).await?;
-                     match message {
--                        ClientMessage::ModifyQuerySet { new_version, .. } => {
++                let request_id = loop {
++                    let message = receive_message(&mut socket).await?;
++                    match message {
 +                        ClientMessage::ModifyQuerySet {
 +                            base_version,
 +                            new_version,
@@ -1614,34 +1875,36 @@ index d048d3a87adf3a8c9d52732e775b9ef016b73d66..8d7a78bcfa6403bc5df1c0181c4502e6
 +                            assert_eq!(*new_version, *base_version + 1);
 +                            assert!(modifications.is_empty());
 +                            restored_query_sets += 1;
-                             version.query_set = new_version;
-                         },
-                         ClientMessage::Mutation { request_id, .. } => {
-@@ -90,6 +119,7 @@ async fn mutation_is_deduplicated_after_losing_responses() -> anyhow::Result<()>
-                         _ => anyhow::bail!("Unexpected client message: {message:?}"),
-                     }
-                 };
++                            version.query_set = new_version;
++                        },
++                        ClientMessage::Mutation { request_id, .. } => {
++                            mutations.push(message);
++                            break request_id;
++                        },
++                        _ => anyhow::bail!("Unexpected client message: {message:?}"),
++                    }
++                };
 +                assert_eq!(restored_query_sets, usize::from(attempt > 0));
- 
-                 // Model the backend's committed-success lookup by (session_id, request_id).
-                 let result = *committed
-@@ -104,18 +134,28 @@ async fn mutation_is_deduplicated_after_losing_responses() -> anyhow::Result<()>
-                     continue;
-                 }
- 
--                version.ts = Timestamp::try_from(result)?;
-                 let response = ServerMessage::MutationResponse {
-                     request_id,
-                     result: Ok(Value::Int64(result)),
--                    ts: Some(version.ts),
++
++                // Model the backend's committed-success lookup by (session_id, request_id).
++                let result = *committed
++                    .entry((Uuid::from(session_id), request_id))
++                    .or_insert_with(|| {
++                        counter += 1;
++                        counter
++                    });
++                if attempt < 2 {
++                    // The mutation committed, but the connection drops before its response.
++                    drop(socket);
++                    continue;
++                }
++
++                let response = ServerMessage::MutationResponse {
++                    request_id,
++                    result: Ok(Value::Int64(result)),
 +                    ts: Some(Timestamp::try_from(result)?),
-                     log_lines: LogLinesMessage(vec![]),
-                 };
--                socket
--                    .send(Message::Text(
--                        serde_json::Value::from(response).to_string().into(),
--                    ))
--                    .await?;
++                    log_lines: LogLinesMessage(vec![]),
++                };
 +                if attempt == 2 {
 +                    socket
 +                        .send(Message::Text(
@@ -1658,13 +1921,18 @@ index d048d3a87adf3a8c9d52732e775b9ef016b73d66..8d7a78bcfa6403bc5df1c0181c4502e6
 +                // The replay is in flight when this transition completes the retained
 +                // mutation. Its later response must leave this connection usable.
 +                version.ts = Timestamp::try_from(result + 1)?;
-                 let transition = ServerMessage::<Value>::Transition {
-                     start_version: StateVersion::initial(),
-                     end_version: version,
-@@ -128,16 +168,86 @@ async fn mutation_is_deduplicated_after_losing_responses() -> anyhow::Result<()>
-                         serde_json::Value::from(transition).to_string().into(),
-                     ))
-                     .await?;
++                let transition = ServerMessage::<Value>::Transition {
++                    start_version: StateVersion::initial(),
++                    end_version: version,
++                    modifications: vec![],
++                    client_clock_skew: None,
++                    server_ts: None,
++                };
++                socket
++                    .send(Message::Text(
++                        serde_json::Value::from(transition).to_string().into(),
++                    ))
++                    .await?;
 +                socket
 +                    .send(Message::Text(
 +                        serde_json::Value::from(response).to_string().into(),
@@ -1722,14 +1990,10 @@ index d048d3a87adf3a8c9d52732e775b9ef016b73d66..8d7a78bcfa6403bc5df1c0181c4502e6
 +                        _ => {},
 +                    }
 +                }
-             }
-             Ok::<_, anyhow::Error>((counter, sessions, mutations))
-         };
- 
--        let (result, (counter, sessions, mutations)) =
--            futures::try_join!(client.mutation("incrementCounter", BTreeMap::new()), server,)?;
--        assert_eq!(result, FunctionResult::Value(Value::Int64(1)));
--        assert_eq!(counter, 1, "The mutation must commit only once");
++            }
++            Ok::<_, anyhow::Error>((counter, sessions, mutations))
++        };
++
 +        let caller = async {
 +            for result in [1, 2] {
 +                assert_eq!(
@@ -1742,34 +2006,36 @@ index d048d3a87adf3a8c9d52732e775b9ef016b73d66..8d7a78bcfa6403bc5df1c0181c4502e6
 +        let ((), (counter, sessions, mutations)) = futures::try_join!(caller, server)?;
 +        assert_eq!(counter, 2, "Each logical mutation must commit only once");
 +        assert_eq!(sessions.len(), 4);
-         assert!(sessions.windows(2).all(|pair| pair[0] == pair[1]));
--        assert!(mutations.windows(2).all(|pair| pair[0] == pair[1]));
++        assert!(sessions.windows(2).all(|pair| pair[0] == pair[1]));
 +        assert_eq!(
 +            mutations.len(),
 +            5,
 +            "Four original submissions and one following mutation"
 +        );
 +        assert!(mutations[..4].windows(2).all(|pair| pair[0] == pair[1]));
-         Ok(())
-     })
-     .await?
-@@ -149,9 +259,10 @@ async fn independent_clients_have_distinct_sessions() -> anyhow::Result<()> {
-         let listener = TcpListener::bind("127.0.0.1:0").await?;
-         let url = format!("http://{}", listener.local_addr()?);
-         let _first_client = ConvexClient::new(&url).await?;
--        let (_first_socket, first_session, first_count) = accept_connection(&listener).await?;
++        Ok(())
++    })
++    .await?
++}
++
++#[tokio::test]
++async fn independent_clients_have_distinct_sessions() -> anyhow::Result<()> {
++    timeout(Duration::from_secs(10), async {
++        let listener = TcpListener::bind("127.0.0.1:0").await?;
++        let url = format!("http://{}", listener.local_addr()?);
++        let _first_client = ConvexClient::new(&url).await?;
 +        let (_first_socket, first_session, first_count, _) = accept_connection(&listener).await?;
-         let _second_client = ConvexClient::new(&url).await?;
--        let (_second_socket, second_session, second_count) = accept_connection(&listener).await?;
++        let _second_client = ConvexClient::new(&url).await?;
 +        let (_second_socket, second_session, second_count, _) =
 +            accept_connection(&listener).await?;
- 
-         assert_ne!(first_session, second_session);
-         assert_eq!(first_count, 0);
-@@ -160,3 +271,240 @@ async fn independent_clients_have_distinct_sessions() -> anyhow::Result<()> {
-     })
-     .await?
- }
++
++        assert_ne!(first_session, second_session);
++        assert_eq!(first_count, 0);
++        assert_eq!(second_count, 0);
++        Ok(())
++    })
++    .await?
++}
 +
 +#[test]
 +fn mutation_responses_still_validate_request_identity_and_type() -> anyhow::Result<()> {
